@@ -1,4 +1,4 @@
-GO_TOOLCHAIN ?= go1.25.8
+GO_TOOLCHAIN ?= go1.26.11
 BIN_DIR ?= ./bin
 
 .PHONY: build
@@ -7,9 +7,9 @@ build:
 
 .PHONY: tools
 tools:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.3.0
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.35.0
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/cmd/goimports@v0.35.0
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.53.0
+	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/cmd/goimports@v0.53.0
 
 .PHONY: clean
 clean:
