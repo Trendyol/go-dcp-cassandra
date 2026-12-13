@@ -24,30 +24,32 @@ type Model interface {
 
 // Raw describes a Cassandra table mutation (INSERT/UPSERT/UPDATE/DELETE) or raw CQL query.
 type Raw struct {
-	Keyspace  string
-	Table     string
-	Document  map[string]any
-	Operation OperationType
-	Filter    map[string]any
-	RowKey    map[string]any
-	Query     string
-	Values    []any
-	ID        string
-	Timestamp int64
-	TTL       time.Duration
+	Keyspace   string
+	Table      string
+	Document   map[string]any
+	Operation  OperationType
+	Filter     map[string]any
+	RowKey     map[string]any
+	Query      string
+	Values     []any
+	ID         string
+	Timestamp  int64
+	TTL        time.Duration
+	Idempotent bool
 }
 
 // ExecArgs holds the normalized arguments for executing a Cassandra model.
 type ExecArgs struct {
-	Keyspace  string
-	Document  map[string]any
-	Filter    map[string]any
-	Query     string
-	Values    []any
-	Table     string
-	Operation OperationType
-	Timestamp int64
-	TTL       time.Duration
+	Keyspace   string
+	Document   map[string]any
+	Filter     map[string]any
+	Query      string
+	Values     []any
+	Table      string
+	Operation  OperationType
+	Timestamp  int64
+	TTL        time.Duration
+	Idempotent bool
 }
 
 func (r *Raw) Convert() *ExecArgs {
@@ -55,16 +57,31 @@ func (r *Raw) Convert() *ExecArgs {
 		return nil
 	}
 	return &ExecArgs{
-		Keyspace:  r.Keyspace,
-		Table:     r.Table,
-		Document:  r.Document,
-		Operation: r.Operation,
-		Filter:    r.Filter,
-		Query:     r.Query,
-		Values:    r.Values,
-		Timestamp: r.Timestamp,
-		TTL:       r.TTL,
+		Keyspace:   r.Keyspace,
+		Table:      r.Table,
+		Document:   r.Document,
+		Operation:  r.Operation,
+		Filter:     r.Filter,
+		Query:      r.Query,
+		Values:     r.Values,
+		Timestamp:  r.Timestamp,
+		TTL:        r.TTL,
+		Idempotent: r.Idempotent,
 	}
+}
+
+func (r *Raw) isRawCQL() bool {
+	return r != nil && (r.Operation == RawQuery || (r.Query != "" && r.Operation == ""))
+}
+
+func (r *Raw) isIdempotent() bool {
+	if r == nil {
+		return true
+	}
+	if r.isRawCQL() {
+		return r.Idempotent
+	}
+	return true
 }
 
 func (r *Raw) orderingKey(defaultKeyspace, fallbackKey string) string {

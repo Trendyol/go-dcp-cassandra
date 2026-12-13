@@ -34,6 +34,35 @@ const (
 	cqlErrCodeUnprepared      = 0x2500
 )
 
+func isUnambiguousPreExecError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, gocql.ErrSessionClosed) {
+		return false
+	}
+	if errors.Is(err, gocql.ErrNoConnections) {
+		return true
+	}
+	var reqErr gocql.RequestError
+	if errors.As(err, &reqErr) {
+		switch reqErr.Code() {
+		case cqlErrCodeUnavailable,
+			cqlErrCodeOverloaded,
+			cqlErrCodeIsBootstrapping,
+			cqlErrCodeUnprepared:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isRetryableForStatement(err error, idempotent bool) bool {
+	if !idempotent {
+		return isUnambiguousPreExecError(err)
+	}
+	return isRetryableCassandraError(err)
+}
+
 func isRetryableCassandraError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false

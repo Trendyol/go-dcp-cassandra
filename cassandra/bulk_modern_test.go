@@ -573,3 +573,263 @@ func TestModelConvertOrderingKeyAndCacheCapAndShutdownCancel(t *testing.T) {
 	assert.Nil(t, b.TakeFatalErr())
 	b.Close()
 }
+
+func TestProcessBatchSync_PreCanceledContextDoesNotAck(t *testing.T) {
+	sess := &recordingSession{}
+	cfg := testBulkCfg(1) // concurrentRequest: 1 (sync path)
+	b, err := NewBulkWithOptions(cfg, func() {}, Options{Session: sess})
+	require.NoError(t, err)
+	defer b.Close()
+
+	var acked, committed atomic.Bool
+	b.ProcessBatch(
+		2,
+		func(i int) (time.Time, string, []Model) {
+			if i == 0 {
+				// Simulate shutdown drain timer canceling reqCtx while mapper is still running.
+				b.MarkShuttingDown()
+				b.Cancel()
+			}
+			return time.Now(), fmt.Sprintf("k%d", i), []Model{
+				&Raw{Table: "items", Document: map[string]any{"id": fmt.Sprintf("k%d", i)}, Operation: Upsert},
+			}
+		},
+		func() { acked.Store(true) },
+		func() { committed.Store(true) },
+	)
+
+	assert.Empty(t, sess.ops, "no writes should run after parent context is canceled")
+	assert.False(t, acked.Load(), "canceled batch must never be acknowledged")
+	assert.False(t, committed.Load(), "canceled batch must never be committed")
+
+	// Pre-canceled empty batch must also skip ack.
+	b.ProcessBatch(
+		1,
+		func(int) (time.Time, string, []Model) { return time.Now(), "empty", nil },
+		func() { acked.Store(true) },
+		func() { committed.Store(true) },
+	)
+	assert.False(t, acked.Load(), "empty batch under canceled context must not be acknowledged")
+}
+
+func TestRawQuery_IdempotencyGatedRetries(t *testing.T) {
+	t.Run("non-idempotent raw query does not retry on ambiguous EOF", func(t *testing.T) {
+		var attempts atomic.Int32
+		sess := &recordingSession{
+			execFn: func(context.Context, string, []any) error {
+				attempts.Add(1)
+				return io.EOF
+			},
+		}
+		b, err := NewBulkWithOptions(testBulkCfg(1), func() {}, Options{Session: sess})
+		require.NoError(t, err)
+		defer b.Close()
+
+		var acked bool
+		assert.Panics(t, func() {
+			b.ProcessBatch(
+				1,
+				func(int) (time.Time, string, []Model) {
+					return time.Now(), "c1", []Model{
+						&Raw{Operation: RawQuery, Query: "UPDATE ks.counters SET cnt = cnt + 1 WHERE id = ?", Values: []any{"c1"}},
+					}
+				},
+				func() { acked = true },
+				func() {},
+			)
+		})
+		assert.Equal(t, int32(1), attempts.Load(), "non-idempotent raw query must not retry on ambiguous EOF")
+		assert.False(t, acked)
+	})
+
+	t.Run("non-idempotent raw query inside batch does not retry on ambiguous EOF", func(t *testing.T) {
+		var attempts atomic.Int32
+		sess := &recordingSession{
+			batchFn: func(context.Context, BatchType, int64, []string) error {
+				attempts.Add(1)
+				return io.EOF
+			},
+		}
+		cfg := testBulkCfg(1)
+		cfg.Cassandra.BatchPerEvent = true
+		b, err := NewBulkWithOptions(cfg, func() {}, Options{Session: sess})
+		require.NoError(t, err)
+		defer b.Close()
+
+		assert.Panics(t, func() {
+			b.ProcessBatch(
+				1,
+				func(int) (time.Time, string, []Model) {
+					return time.Now(), "c1", []Model{
+						&Raw{Table: "t", Document: map[string]any{"id": "1"}, Operation: Upsert},
+						&Raw{Operation: RawQuery, Query: "UPDATE ks.counters SET cnt = cnt + 1 WHERE id = ?", Values: []any{"c1"}},
+					}
+				},
+				func() {},
+				func() {},
+			)
+		})
+		assert.Equal(t, int32(1), attempts.Load(), "batch containing non-idempotent raw query must not retry on ambiguous EOF")
+	})
+
+	t.Run("explicit Idempotent true raw query retries on EOF", func(t *testing.T) {
+		var attempts atomic.Int32
+		sess := &recordingSession{
+			execFn: func(context.Context, string, []any) error {
+				if attempts.Add(1) == 1 {
+					return io.EOF
+				}
+				return nil
+			},
+		}
+		b, err := NewBulkWithOptions(testBulkCfg(1), func() {}, Options{Session: sess})
+		require.NoError(t, err)
+		defer b.Close()
+
+		acked := false
+		b.ProcessBatch(
+			1,
+			func(int) (time.Time, string, []Model) {
+				return time.Now(), "k1", []Model{
+					&Raw{
+						Operation:  RawQuery,
+						Query:      "INSERT INTO ks.items (id, val) VALUES (?, ?)",
+						Values:     []any{"k1", "v1"},
+						Idempotent: true,
+					},
+				}
+			},
+			func() { acked = true },
+			func() {},
+		)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.True(t, acked)
+	})
+
+	t.Run("non-idempotent raw query still retries unambiguous ErrNoConnections", func(t *testing.T) {
+		var attempts atomic.Int32
+		sess := &recordingSession{
+			execFn: func(context.Context, string, []any) error {
+				if attempts.Add(1) == 1 {
+					return gocql.ErrNoConnections
+				}
+				return nil
+			},
+		}
+		b, err := NewBulkWithOptions(testBulkCfg(1), func() {}, Options{Session: sess})
+		require.NoError(t, err)
+		defer b.Close()
+
+		acked := false
+		b.ProcessBatch(
+			1,
+			func(int) (time.Time, string, []Model) {
+				return time.Now(), "c1", []Model{
+					&Raw{Operation: RawQuery, Query: "UPDATE ks.counters SET cnt = cnt + 1 WHERE id = ?", Values: []any{"c1"}},
+				}
+			},
+			func() { acked = true },
+			func() {},
+		)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.True(t, acked)
+	})
+}
+
+func TestBulkPipeline_PendingAcksBoundedBackpressure(t *testing.T) {
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+
+	sess := &recordingSession{
+		execFn: func(_ context.Context, _ string, values []any) error {
+			if len(values) > 0 && values[0] == "slow-0" {
+				close(slowStarted)
+				<-slowRelease
+			}
+			return nil
+		},
+	}
+
+	cfg := testBulkCfg(4) // maxInFlight=4 => maxPendingAcks=8
+	b, err := NewBulkWithOptions(cfg, func() {}, Options{Session: sess})
+	require.NoError(t, err)
+	defer b.Close()
+
+	const totalBatches = 40
+	var ackMu sync.Mutex
+	ackOrder := make([]int, 0, totalBatches)
+	recordAck := func(idx int) func() {
+		return func() {
+			ackMu.Lock()
+			ackOrder = append(ackOrder, idx)
+			ackMu.Unlock()
+		}
+	}
+
+	// Submit slow head-of-line batch #0.
+	b.ProcessBatch(
+		1,
+		func(int) (time.Time, string, []Model) {
+			return time.Now(), "slow-0", []Model{
+				&Raw{Table: "items", Document: map[string]any{"id": "slow-0"}, Operation: Upsert, ID: "slow-0"},
+			}
+		},
+		recordAck(0),
+		func() {},
+	)
+	<-slowStarted
+
+	var entered atomic.Int32
+	producerDone := make(chan struct{})
+	go func() {
+		defer close(producerDone)
+		for i := 1; i < totalBatches; i++ {
+			idx := i
+			key := fmt.Sprintf("fast-%d", idx)
+			b.ProcessBatch(
+				1,
+				func(int) (time.Time, string, []Model) {
+					entered.Add(1)
+					return time.Now(), key, []Model{
+						&Raw{Table: "items", Document: map[string]any{"id": key}, Operation: Upsert, ID: key},
+					}
+				},
+				recordAck(idx),
+				func() {},
+			)
+		}
+	}()
+
+	// Wait until pendingAcks reaches the cap (8) and confirm backpressure halts further ingestion.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.SnapshotMetrics().PendingAcks == int64(b.pipeline.maxPendingAcks) && b.SnapshotMetrics().SlotWaitsTotal > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	snap := b.SnapshotMetrics()
+	assert.Equal(t, int64(b.pipeline.maxPendingAcks), snap.PendingAcks, "pending acks must be capped at maxPendingAcks")
+	assert.LessOrEqual(t, int(entered.Load()), b.pipeline.maxPendingAcks, "backpressure must stop mapping once pendingAcks cap is reached")
+	assert.Greater(t, snap.SlotWaitsTotal, uint64(0))
+
+	// Release head-of-line batch and verify all batches drain & ack in strict FIFO order.
+	close(slowRelease)
+	select {
+	case <-producerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producer did not finish after releasing slow batch")
+	}
+	b.Drain()
+
+	wantOrder := make([]int, totalBatches)
+	for i := range totalBatches {
+		wantOrder[i] = i
+	}
+	ackMu.Lock()
+	assert.Equal(t, wantOrder, ackOrder)
+	ackMu.Unlock()
+	assert.Equal(t, int64(0), b.SnapshotMetrics().PendingAcks)
+}

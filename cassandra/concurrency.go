@@ -85,6 +85,7 @@ type bulkPipeline struct {
 	keyConflictWaitTotal atomic.Uint64
 	mu                   sync.Mutex
 	maxInFlight          int
+	maxPendingAcks       int
 	inFlight             int
 	barrierInFlight      int
 	mapping              int
@@ -93,13 +94,23 @@ type bulkPipeline struct {
 }
 
 func newBulkPipeline(maxInFlight, slotCap int) *bulkPipeline {
+	inFlightCap := max(maxInFlight, 1)
 	p := &bulkPipeline{
-		maxInFlight: max(maxInFlight, 1),
-		activeKeys:  make(map[string]struct{}, max(slotCap, 64)),
-		freeSlots:   make([]*batchSlot, 0, max(maxInFlight, 1)+1),
+		maxInFlight:    inFlightCap,
+		maxPendingAcks: max(inFlightCap*2, 2),
+		activeKeys:     make(map[string]struct{}, max(slotCap, 64)),
+		freeSlots:      make([]*batchSlot, 0, inFlightCap+1),
 	}
 	p.cond = sync.NewCond(&p.mu)
 	return p
+}
+
+func (p *bulkPipeline) hasPendingBackpressureLocked() bool {
+	return len(p.pendingAcks) >= p.maxPendingAcks
+}
+
+func (p *bulkPipeline) atCapacityLocked() bool {
+	return p.inFlight >= p.maxInFlight || p.hasPendingBackpressureLocked()
 }
 
 func (p *bulkPipeline) wake() {
@@ -160,7 +171,7 @@ func (p *bulkPipeline) endMapping() {
 func (p *bulkPipeline) acquireSlot(b *Bulk, capHint int) (*batchSlot, bool) {
 	p.mu.Lock()
 	waited := false
-	for p.inFlight >= p.maxInFlight && p.fatalErr == nil && !p.canceled && !b.IsClosed() {
+	for p.atCapacityLocked() && p.fatalErr == nil && !p.canceled && !b.IsClosed() {
 		if !waited {
 			waited = true
 			p.slotWaitTotal.Add(1)
@@ -226,9 +237,9 @@ func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func(), 
 	p.mu.Lock()
 	slotWaited := false
 	keyWaited := false
-	for (p.inFlight >= p.maxInFlight || p.hasConflictLocked(slot)) &&
+	for (p.atCapacityLocked() || p.hasConflictLocked(slot)) &&
 		p.fatalErr == nil && !p.canceled && !b.IsClosed() {
-		if p.inFlight >= p.maxInFlight && !slotWaited {
+		if p.atCapacityLocked() && !slotWaited {
 			slotWaited = true
 			p.slotWaitTotal.Add(1)
 		} else if p.hasConflictLocked(slot) && !keyWaited {
@@ -278,6 +289,14 @@ func (p *bulkPipeline) submit(b *Bulk, slot *batchSlot, ackFn, commitFn func(), 
 
 func (p *bulkPipeline) submitEmpty(b *Bulk, ackFn, commitFn func()) {
 	p.mu.Lock()
+	waited := false
+	for p.hasPendingBackpressureLocked() && p.fatalErr == nil && !p.canceled && !b.IsClosed() {
+		if !waited {
+			waited = true
+			p.slotWaitTotal.Add(1)
+		}
+		p.cond.Wait()
+	}
 	if p.fatalErr != nil {
 		if !b.IsStopping() && !b.IsClosed() {
 			err := p.fatalErr
@@ -361,6 +380,7 @@ func (p *bulkPipeline) drainReadyAcks(b *Bulk) {
 			p.mu.Unlock()
 			return
 		}
+		p.cond.Broadcast()
 		p.mu.Unlock()
 
 		for _, e := range ready {

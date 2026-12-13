@@ -75,7 +75,7 @@ Example: [Simple](example/simple/main.go) ([config.yml](example/simple/config.ym
 
 **Builder options:** `SetMapper` · `SetBatchMapper` · `SetSinkResponseHandler` · `SetSession` · `SetMetadata` / `SetMetadataFunc` · `SetLogger` · `SetMetricCollectors` (plus `connector.GetBulk()`, `connector.GetSession()`, and `connector.GetDcpClient()`).
 
-> Use `cassandra.Raw{Operation: cassandra.RawQuery, Query: "UPDATE ks.counters SET n = n + 1 WHERE id = ?", Values: []any{"k"}}` for arbitrary CQL statements. Implement `cassandra.SinkResponseHandler` (`OnSuccess`, `OnError`, optional `OnInit`/`Close`) to isolate per-write failures without stalling valid writes in the same batch (panic inside `OnError` to abort without acking).
+> Use `cassandra.Raw{Operation: cassandra.RawQuery, Query: "UPDATE ks.counters SET n = n + 1 WHERE id = ?", Values: []any{"k"}}` for arbitrary CQL statements (raw queries are not retried on ambiguous transport/timeout errors unless `Idempotent: true` is set). Implement `cassandra.SinkResponseHandler` (`OnSuccess`, `OnError`, optional `OnInit`/`Close`) to isolate per-write failures without stalling valid writes in the same batch (panic inside `OnError` to abort without acking).
 
 ## Configuration
 

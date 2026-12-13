@@ -98,6 +98,10 @@ func (q *GocqlQueryAdapter) ExecContext(ctx context.Context) error {
 	return q.q.ExecContext(ctx)
 }
 
+func (q *GocqlQueryAdapter) SetIdempotent(idempotent bool) {
+	q.q.Idempotent(idempotent)
+}
+
 type GocqlBatchAdapter struct {
 	batch *gocql.Batch
 }
@@ -120,6 +124,22 @@ func (b *GocqlBatchAdapter) ExecuteBatch() error {
 
 func (b *GocqlBatchAdapter) ExecuteBatchContext(ctx context.Context) error {
 	return b.batch.ExecContext(ctx)
+}
+
+func (b *GocqlBatchAdapter) SetIdempotent(idempotent bool) {
+	for i := range b.batch.Entries {
+		b.batch.Entries[i].Idempotent = idempotent
+	}
+}
+
+type idempotentSetter interface {
+	SetIdempotent(bool)
+}
+
+func applyIdempotent(target any, idempotent bool) {
+	if setter, ok := target.(idempotentSetter); ok {
+		setter.SetIdempotent(idempotent)
+	}
 }
 
 func execQueryWithContext(ctx context.Context, q Query) error {

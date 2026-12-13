@@ -461,6 +461,9 @@ func (b *Bulk) processBatchSync(
 	}
 
 	if len(items) == 0 {
+		if b.IsClosed() || (b.reqCtx != nil && b.reqCtx.Err() != nil) {
+			return
+		}
 		if ackFn != nil {
 			ackFn()
 		}
@@ -868,6 +871,14 @@ func (b *Bulk) executeBatchWithContext(
 		b.executeWave(batchCtx, wave, recordFatal, recordCancel)
 	}
 
+	if firstFatal == nil && !firstCancel && ctx.Err() != nil {
+		if b.isShutdownCancellation(ctx.Err()) || errors.Is(ctx.Err(), context.Canceled) {
+			firstCancel = true
+		} else {
+			firstFatal = ctx.Err()
+		}
+	}
+
 	dur := time.Since(started)
 	failed := firstFatal != nil || firstCancel
 	b.recordBatchMetrics(dur, eventTime, len(batch), estBytes, failed)
@@ -1242,9 +1253,12 @@ func (b *Bulk) execSingleWithRetry(ctx context.Context, raw *Raw) error {
 		return err
 	}
 
+	idempotent := raw.isIdempotent()
 	started := time.Now()
-	err = b.runWithRetry(ctx, func(attemptCtx context.Context) error {
-		return execQueryWithContext(attemptCtx, b.session.PreparedQuery(query, values...))
+	err = b.runWithRetry(ctx, idempotent, func(attemptCtx context.Context) error {
+		q := b.session.PreparedQuery(query, values...)
+		applyIdempotent(q, idempotent)
+		return execQueryWithContext(attemptCtx, q)
 	})
 	b.recordWriteResult(raw.Table, string(raw.Operation), err, time.Since(started))
 	if err != nil {
@@ -1280,11 +1294,15 @@ func (b *Bulk) execBatchUnitWithRetry(ctx context.Context, items []BatchItem) er
 		query  string
 		values []any
 	}
+	batchIdempotent := true
 	entries := make([]preparedEntry, 0, len(items))
 	for _, it := range items {
 		raw, ok := it.Model.(*Raw)
 		if !ok || raw == nil {
 			continue
+		}
+		if !raw.isIdempotent() {
+			batchIdempotent = false
 		}
 		q, vals, err := b.buildQueryAndValuesValidated(raw, !useBatchTS)
 		if err != nil {
@@ -1300,7 +1318,7 @@ func (b *Bulk) execBatchUnitWithRetry(ctx context.Context, items []BatchItem) er
 	}
 
 	started := time.Now()
-	err := b.runWithRetry(ctx, func(attemptCtx context.Context) error {
+	err := b.runWithRetry(ctx, batchIdempotent, func(attemptCtx context.Context) error {
 		batch := b.session.NewBatch(b.batchType)
 		if useBatchTS {
 			batch.WithTimestamp(commonTS)
@@ -1311,6 +1329,7 @@ func (b *Bulk) execBatchUnitWithRetry(ctx context.Context, items []BatchItem) er
 		if batch.Size() == 0 {
 			return nil
 		}
+		applyIdempotent(batch, batchIdempotent)
 		return execBatchWithContext(attemptCtx, batch)
 	})
 	dur := time.Since(started)
@@ -1360,7 +1379,7 @@ func resolveBatchTimestamp(items []BatchItem) (int64, bool) {
 	return common, true
 }
 
-func (b *Bulk) runWithRetry(ctx context.Context, fn func(attemptCtx context.Context) error) error {
+func (b *Bulk) runWithRetry(ctx context.Context, idempotent bool, fn func(attemptCtx context.Context) error) error {
 	timeout := b.timeout
 	if timeout <= 0 {
 		timeout = config.DefaultTimeout
@@ -1384,7 +1403,7 @@ func (b *Bulk) runWithRetry(ctx context.Context, fn func(attemptCtx context.Cont
 		if b.isShutdownCancellation(err) || ctx.Err() != nil {
 			return err
 		}
-		if attempt >= b.maxRetries || !isRetryableCassandraError(err) {
+		if attempt >= b.maxRetries || !isRetryableForStatement(err, idempotent) {
 			return err
 		}
 		if b.metrics != nil {
