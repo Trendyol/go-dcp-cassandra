@@ -50,15 +50,25 @@ func newBulk(session Session) *Bulk {
 func TestBulkOperations(t *testing.T) {
 	t.Run("Insert", func(t *testing.T) {
 		m := &Raw{Table: "t", Document: map[string]interface{}{"id": "1"}, Operation: Insert}
-		assert.Equal(t, Insert, m.Operation)
+		ea := m.Convert()
+		assert.Equal(t, "t", ea.Table)
+		assert.Equal(t, "1", ea.Document["id"])
+		assert.Equal(t, Insert, ea.Operation)
 	})
 	t.Run("Update", func(t *testing.T) {
 		m := &Raw{Table: "t", Document: map[string]interface{}{"name": "x"}, Filter: map[string]interface{}{"id": "1"}, Operation: Update}
-		assert.Equal(t, Update, m.Operation)
+		ea := m.Convert()
+		assert.Equal(t, "t", ea.Table)
+		assert.Equal(t, "x", ea.Document["name"])
+		assert.Equal(t, "1", ea.Filter["id"])
+		assert.Equal(t, Update, ea.Operation)
 	})
 	t.Run("Delete", func(t *testing.T) {
 		m := &Raw{Table: "t", Filter: map[string]interface{}{"id": "1"}, Operation: Delete}
-		assert.Equal(t, Delete, m.Operation)
+		ea := m.Convert()
+		assert.Equal(t, "t", ea.Table)
+		assert.Equal(t, "1", ea.Filter["id"])
+		assert.Equal(t, Delete, ea.Operation)
 	})
 }
 
@@ -140,7 +150,7 @@ func TestFlush_TriggeredBySize(t *testing.T) {
 	b.maxInFlightRequests = 10
 
 	ctx := newListenerContext(func() {})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		b.AddActions(ctx, time.Now(), []Model{
 			&Raw{Table: "t", Document: map[string]interface{}{"id": fmt.Sprintf("%d", i)}, Operation: Insert},
 		})
@@ -311,7 +321,7 @@ func TestFlush_CommitAfterAllWrites(t *testing.T) {
 	}
 
 	ctx := newListenerContext(func() {})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		b.AddActions(ctx, time.Now(), []Model{
 			&Raw{Table: "t", Document: map[string]interface{}{"id": fmt.Sprintf("%d", i)}, Operation: Insert},
 		})
@@ -505,7 +515,7 @@ func TestBulk_PreparedStatementCaching(t *testing.T) {
 func TestBulk_ConcurrentInserts(t *testing.T) {
 	b := newBulk(&mockSession{})
 	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Go(func() {
 			_ = b.insert(&Raw{
 				Table:     fmt.Sprintf("table%d", i%3),
@@ -536,10 +546,10 @@ func TestBulk_HighConcurrency_VBucketSimulation(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// 100 goroutines simulating vBucket processors adding actions concurrently.
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		wg.Go(func() {
 			ctx := newListenerContext(func() {})
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				b.AddActions(ctx, time.Now(), []Model{
 					&Raw{
 						Table:     fmt.Sprintf("t%d", j%5),
@@ -553,7 +563,7 @@ func TestBulk_HighConcurrency_VBucketSimulation(t *testing.T) {
 
 	// Concurrent metric reads (Prometheus collector).
 	wg.Go(func() {
-		for k := 0; k < 200; k++ {
+		for range 200 {
 			m := b.GetMetric()
 			_ = m.ProcessLatencyMs
 			_ = m.BulkRequestSize
@@ -608,13 +618,13 @@ func TestBulk_MetricRace(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for i := 0; i < 50; i++ {
+		for range 50 {
 			_ = b.GetMetric()
 		}
 	})
 	wg.Go(func() {
 		ctx := newListenerContext(func() {})
-		for i := 0; i < 50; i++ {
+		for i := range 50 {
 			b.AddActions(ctx, time.Now(), []Model{
 				&Raw{Table: "t", Document: map[string]interface{}{"id": fmt.Sprintf("%d", i)}, Operation: Insert},
 			})
@@ -632,9 +642,10 @@ func TestBulk_CacheKeyCollision_Insert(t *testing.T) {
 	raw1 := &Raw{Table: "t", Document: map[string]interface{}{"a": "1", "b": "2"}, Operation: Insert}
 	raw2 := &Raw{Table: "t", Document: map[string]interface{}{"x": "1", "y": "2"}, Operation: Insert}
 
-	q1, _ := b.buildInsertValues(raw1, false)
-	q2, _ := b.buildInsertValues(raw2, false)
-
+	q1, vals1 := b.buildInsertValues(raw1, true)
+	q2, vals2 := b.buildInsertValues(raw2, false)
+	assert.NotEmpty(t, vals1)
+	assert.NotEmpty(t, vals2)
 	assert.NotEqual(t, q1, q2, "different columns must produce different INSERT queries")
 }
 
@@ -651,9 +662,10 @@ func TestBulk_CacheKeyCollision_Update(t *testing.T) {
 		Filter: map[string]interface{}{"pk2": "1"}, Operation: Update,
 	}
 
-	q1, _ := b.buildUpdateValues(raw1, false)
-	q2, _ := b.buildUpdateValues(raw2, false)
-
+	q1, vals1 := b.buildUpdateValues(raw1, true)
+	q2, vals2 := b.buildUpdateValues(raw2, false)
+	assert.NotEmpty(t, vals1)
+	assert.NotEmpty(t, vals2)
 	assert.NotEqual(t, q1, q2, "different columns must produce different UPDATE queries")
 }
 
@@ -664,9 +676,10 @@ func TestBulk_CacheKeyCollision_Delete(t *testing.T) {
 	raw1 := &Raw{Table: "t", Filter: map[string]interface{}{"a": "1", "b": "2"}, Operation: Delete}
 	raw2 := &Raw{Table: "t", Filter: map[string]interface{}{"x": "1", "y": "2"}, Operation: Delete}
 
-	q1, _ := b.buildDeleteValues(raw1, false)
-	q2, _ := b.buildDeleteValues(raw2, false)
-
+	q1, vals1 := b.buildDeleteValues(raw1, true)
+	q2, vals2 := b.buildDeleteValues(raw2, false)
+	assert.NotEmpty(t, vals1)
+	assert.NotEmpty(t, vals2)
 	assert.NotEqual(t, q1, q2, "different filter columns must produce different DELETE queries")
 }
 

@@ -2,10 +2,12 @@ package connector
 
 import (
 	"encoding/json"
-	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Trendyol/go-dcp-cassandra/cassandra"
 	"github.com/Trendyol/go-dcp-cassandra/config"
@@ -13,99 +15,122 @@ import (
 )
 
 var (
-	collectionTableMappings *[]config.CollectionTableMapping
-	mappingCache            = make(map[string]config.CollectionTableMapping)
-	mappingCacheMu          sync.RWMutex
+	globalMapperMu sync.RWMutex
+	globalMapper   *CollectionTableMapper
 )
 
-func SetCollectionTableMappings(mappings *[]config.CollectionTableMapping) {
-	mappingCacheMu.Lock()
-	defer mappingCacheMu.Unlock()
-	collectionTableMappings = mappings
-	mappingCache = make(map[string]config.CollectionTableMapping)
+// CollectionTableMapper resolves Couchbase collections to Cassandra tables without global mutable state.
+type CollectionTableMapper struct {
+	exact      map[string]config.CollectionTableMapping
+	fallback   *config.CollectionTableMapping
+	defaultTTL time.Duration
 }
 
-func DefaultMapper(event couchbase.Event) []cassandra.Model {
+// NewCollectionTableMapper constructs an immutable per-connector mapping index.
+func NewCollectionTableMapper(mappings []config.CollectionTableMapping, defaultTTL time.Duration) *CollectionTableMapper {
+	idx := &CollectionTableMapper{
+		exact:      make(map[string]config.CollectionTableMapping, len(mappings)),
+		defaultTTL: defaultTTL,
+	}
+	for _, m := range mappings {
+		cp := config.CollectionTableMapping{
+			FieldMappings:    maps.Clone(m.FieldMappings),
+			PrimaryKeyFields: slices.Clone(m.PrimaryKeyFields),
+			Collection:       m.Collection,
+			TableName:        m.TableName,
+			TTL:              m.TTL,
+		}
+		if _, exists := idx.exact[cp.Collection]; !exists {
+			idx.exact[cp.Collection] = cp
+		}
+		if idx.fallback == nil && (cp.Collection == "" || cp.Collection == "_default") {
+			fb := cp
+			idx.fallback = &fb
+		}
+	}
+	return idx
+}
+
+// MapEvent maps a single DCP event using this connector's collection table mappings.
+func (m *CollectionTableMapper) MapEvent(event couchbase.Event) []cassandra.Model {
+	if m == nil {
+		panic("collectionTableMappings is not initialized")
+	}
+	if !event.IsMutated && !event.IsDeleted && !event.IsExpired {
+		return nil
+	}
+	mapping := m.findMapping(event.ScopeName, event.CollectionName)
 	if event.IsMutated {
-		mapping := findCollectionTableMapping(event.CollectionName)
-		model := buildUpsertModel(mapping, event)
-		return []cassandra.Model{&model}
-	} else if event.IsDeleted || event.IsExpired {
-		mapping := findCollectionTableMapping(event.CollectionName)
-		model := buildDeleteModel(mapping, event)
+		model := buildUpsertModel(mapping, event, m.defaultTTL)
 		return []cassandra.Model{&model}
 	}
-	return nil
+	model := buildDeleteModel(mapping, event)
+	return []cassandra.Model{&model}
 }
 
-func findCollectionTableMapping(collectionName string) config.CollectionTableMapping {
-	mappingCacheMu.RLock()
-	if mapping, exists := mappingCache[collectionName]; exists {
-		mappingCacheMu.RUnlock()
+func (m *CollectionTableMapper) findMapping(scopeName, collectionName string) config.CollectionTableMapping {
+	if scopeName != "" && collectionName != "" {
+		if mapping, ok := m.exact[scopeName+"."+collectionName]; ok {
+			return mapping
+		}
+	}
+	if mapping, ok := m.exact[collectionName]; ok {
 		return mapping
 	}
-	mappingCacheMu.RUnlock()
-
-	mappingCacheMu.Lock()
-	defer mappingCacheMu.Unlock()
-
-	if mapping, exists := mappingCache[collectionName]; exists {
-		return mapping
+	if m.fallback != nil {
+		return *m.fallback
 	}
+	panic("no mapping found for collection: " + collectionName)
+}
 
-	if collectionTableMappings == nil {
+// SetCollectionTableMappings updates the package-level DefaultMapper configuration.
+// New connectors use an isolated per-connector CollectionTableMapper internally.
+func SetCollectionTableMappings(mappings *[]config.CollectionTableMapping) {
+	globalMapperMu.Lock()
+	defer globalMapperMu.Unlock()
+	if mappings == nil {
+		globalMapper = nil
+		return
+	}
+	globalMapper = NewCollectionTableMapper(*mappings, 0)
+}
+
+// DefaultMapper maps a DCP event using the global mappings set via SetCollectionTableMappings.
+func DefaultMapper(event couchbase.Event) []cassandra.Model {
+	globalMapperMu.RLock()
+	m := globalMapper
+	globalMapperMu.RUnlock()
+	if m == nil {
 		panic("collectionTableMappings is not initialized. Call SetCollectionTableMappings first.")
 	}
-
-	for _, mapping := range *collectionTableMappings {
-		if mapping.Collection == collectionName {
-			mappingCache[collectionName] = mapping
-			return mapping
-		}
-	}
-
-	for _, mapping := range *collectionTableMappings {
-		if mapping.Collection == "" || mapping.Collection == "_default" {
-			mappingCache[collectionName] = mapping
-			return mapping
-		}
-	}
-
-	panic(fmt.Sprintf("no mapping found for collection: %s", collectionName))
+	return m.MapEvent(event)
 }
 
-func getNestedField(document map[string]interface{}, fieldPath string) (interface{}, bool) {
-	if strings.Contains(fieldPath, ".") {
-		parts := strings.Split(fieldPath, ".")
-		current := document
-
-		for i, part := range parts {
-			if i == len(parts)-1 {
-				if value, exists := current[part]; exists {
-					return value, true
-				}
-				return nil, false
-			} else {
-				if value, exists := current[part]; exists {
-					if nested, ok := value.(map[string]interface{}); ok {
-						current = nested
-					} else {
-						return nil, false
-					}
-				} else {
-					return nil, false
-				}
-			}
-		}
+func getNestedField(document map[string]any, fieldPath string) (any, bool) {
+	if !strings.Contains(fieldPath, ".") {
+		value, exists := document[fieldPath]
+		return value, exists
 	}
-
-	if value, exists := document[fieldPath]; exists {
-		return value, true
+	parts := strings.Split(fieldPath, ".")
+	current := document
+	for i, part := range parts {
+		value, exists := current[part]
+		if !exists {
+			return nil, false
+		}
+		if i == len(parts)-1 {
+			return value, true
+		}
+		nested, ok := value.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current = nested
 	}
 	return nil, false
 }
 
-func convertFieldValue(fieldPath string, value interface{}) interface{} {
+func convertFieldValue(fieldPath string, value any) any {
 	if fieldPath == "date" {
 		switch v := value.(type) {
 		case float64:
@@ -121,18 +146,21 @@ func convertFieldValue(fieldPath string, value interface{}) interface{} {
 			return float64(v)
 		}
 	}
-
 	return value
 }
 
-func buildUpsertModel(mapping config.CollectionTableMapping, event couchbase.Event) cassandra.Raw {
-	var sourceDocument map[string]interface{}
-	if err := json.Unmarshal(event.Value, &sourceDocument); err != nil {
-		sourceDocument = make(map[string]interface{})
+func buildUpsertModel(mapping config.CollectionTableMapping, event couchbase.Event, defaultTTL time.Duration) cassandra.Raw {
+	var sourceDocument map[string]any
+	if len(event.Value) > 0 {
+		if err := json.Unmarshal(event.Value, &sourceDocument); err != nil {
+			sourceDocument = make(map[string]any)
+		}
+	}
+	if sourceDocument == nil {
+		sourceDocument = make(map[string]any)
 	}
 
-	targetDocument := make(map[string]interface{})
-
+	targetDocument := make(map[string]any, len(mapping.FieldMappings))
 	for cassandraColumn, sourceField := range mapping.FieldMappings {
 		switch sourceField {
 		case "_key":
@@ -148,27 +176,32 @@ func buildUpsertModel(mapping config.CollectionTableMapping, event couchbase.Eve
 		}
 	}
 
+	ttl := mapping.TTL
+	if ttl <= 0 {
+		ttl = defaultTTL
+	}
+
 	return cassandra.Raw{
 		Table:     mapping.TableName,
 		Document:  targetDocument,
 		Operation: cassandra.Upsert,
+		ID:        string(event.Key),
+		TTL:       ttl,
 	}
 }
 
 func buildDeleteModel(mapping config.CollectionTableMapping, event couchbase.Event) cassandra.Raw {
-	var sourceDocument map[string]interface{}
-	if event.Value != nil {
-		err := json.Unmarshal(event.Value, &sourceDocument)
-		if err != nil {
-			panic(err)
+	var sourceDocument map[string]any
+	if len(event.Value) > 0 {
+		if err := json.Unmarshal(event.Value, &sourceDocument); err != nil {
+			sourceDocument = make(map[string]any)
 		}
 	}
 	if sourceDocument == nil {
-		sourceDocument = make(map[string]interface{})
+		sourceDocument = make(map[string]any)
 	}
 
-	filter := make(map[string]interface{})
-
+	filter := make(map[string]any, len(mapping.FieldMappings))
 	for cassandraColumn, sourceField := range mapping.FieldMappings {
 		switch sourceField {
 		case "_key":
@@ -197,5 +230,6 @@ func buildDeleteModel(mapping config.CollectionTableMapping, event couchbase.Eve
 		Table:     mapping.TableName,
 		Filter:    filter,
 		Operation: cassandra.Delete,
+		ID:        string(event.Key),
 	}
 }

@@ -4,24 +4,39 @@ import (
 	"github.com/Trendyol/go-dcp-cassandra/cassandra"
 )
 
+// DcpEventHandler coordinates synchronous Cassandra batch draining and checkpoint commits
+// across Couchbase DCP rebalance and stream lifecycle transitions.
 type DcpEventHandler struct {
 	bulk     *cassandra.Bulk
 	isFinite bool
 }
 
 func (h *DcpEventHandler) BeforeRebalanceStart() {
+	if h == nil || h.bulk == nil {
+		return
+	}
+	h.bulk.Drain()
+	h.bulk.FlushPendingCommit()
 }
 
 func (h *DcpEventHandler) AfterRebalanceStart() {
 }
 
 func (h *DcpEventHandler) BeforeRebalanceEnd() {
+	if h == nil || h.bulk == nil {
+		return
+	}
+	h.bulk.Drain()
+	h.bulk.FlushPendingCommit()
 }
 
 func (h *DcpEventHandler) AfterRebalanceEnd() {
 }
 
 func (h *DcpEventHandler) BeforeStreamStart() {
+	if h == nil || h.bulk == nil {
+		return
+	}
 	h.bulk.PrepareEndRebalancing()
 }
 
@@ -29,10 +44,14 @@ func (h *DcpEventHandler) AfterStreamStart() {
 }
 
 func (h *DcpEventHandler) BeforeStreamStop() {
-	if h.isFinite {
+	if h == nil || h.bulk == nil {
 		return
 	}
-	h.bulk.PrepareStartRebalancing()
+	h.bulk.Drain()
+	h.bulk.FlushPendingCommit()
+	if !h.isFinite {
+		h.bulk.PrepareStartRebalancing()
+	}
 }
 
 func (h *DcpEventHandler) AfterStreamStop() {

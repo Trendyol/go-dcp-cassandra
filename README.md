@@ -1,293 +1,155 @@
-# Go DCP Cassandra [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-cassandra.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-cassandra) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-cassandra)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-cassandra) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-cassandra/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-cassandra)
+# Go DCP Cassandra
 
-**Go DCP Cassandra** streams documents from Couchbase Database Change Protocol (DCP) and writes to
-Cassandra tables in near real-time.
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-cassandra/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-cassandra) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Trendyol/go-dcp-cassandra/badges/coverage.json)](https://github.com/Trendyol/go-dcp-cassandra/actions/workflows/build.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-cassandra.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-cassandra) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-cassandra)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-cassandra)
+
+Stream documents from Couchbase DCP to Apache Cassandra in near real-time with [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once ack-gated checkpoints) and `apache/cassandra-gocql-driver/v2`.
 
 ## Features
 
-* Custom Cassandra queries **per** DCP event.
-* **Update multiple documents** for a DCP event(see [Example](#example)).
-* Handling different DCP events such as **expiration, deletion and mutation**(see [Example](#example)).
-* **Buffer accumulation** with configurable size and time limits for high-throughput batching.
-* **Concurrent writes** with configurable in-flight request cap.
-* **Per-event unlogged batches** for mappers that emit multiple rows per DCP event.
-* **Scale up and down** by custom membership algorithms(Couchbase, KubernetesHa, Kubernetes StatefulSet or
-  Static, see [examples](https://github.com/Trendyol/go-dcp#examples)).
-* **Easily manageable configurations**.
-* **Flexible mapping** with support for both default mapper (configuration-based) and custom mapper (code-based).
-* **Graceful shutdown** with safe batch writing to Cassandra.
+* **Pipelined concurrent Cassandra writes** (`concurrentRequest: 4`, `maxInFlightRequests: 100`) with strict intra- and cross-batch per-`(keyspace, table, key)` ordering (plus barriers for unkeyed raw CQL) and FIFO offset acknowledgment.
+* **Flexible operations & batching**: `Insert`, `Upsert`, `Update`, `Delete`, and `RawQuery` (arbitrary CQL), per-event CQL `unlogged`/`logged` batches (`batchPerEvent: true`) with deduplicated batch timestamps, per-row or default `TTL`, and optional `USING TIMESTAMP` (`event_time` / `now`).
+* **Tombstone-safe deletes**: `collectionTableMapping[].primaryKeyFields` restricts `DELETE` / expiration `WHERE` clauses to primary key columns.
+* **Resilient retries & isolation**: context-aware exponential backoff with `crypto/rand` jitter for transient Cassandra errors (timeouts, unavailable, overloaded, connection drops), optional `cassandra.SinkResponseHandler` for per-write error isolation, and 15s bounded graceful shutdown (including bounded session close).
+* **TLS / mTLS & multi-DC routing**: full CA / client cert/key TLS (`cassandra.ssl.*`), `token_aware` / `round_robin` policies with `localDC` DC-aware routing, `snappy`/`lz4` compression, and CQL identifier validation.
+* **Hardened config & flexible mapping**: per-event `SetMapper`, batch-level `SetBatchMapper`, or isolated zero-code `collectionTableMapping` (`scope.collection` > `collection` > `_default`), upfront validation, safe YAML `${ENV_VAR}` scalar expansion, and redacted password/URL logging.
+* **Horizontal scaling & observability**: all `go-dcp` membership strategies (`Couchbase`, `KubernetesHa`, `Kubernetes StatefulSet`, `Static`), OpenTelemetry spans (`cassandra.flush`, `cassandra.write`, `cassandra.batch`), and 22 Cassandra-sink Prometheus metrics.
 
-## Example
+## Benchmarks
 
-**Note:** If you prefer to use the default mapper by entering the configuration instead of creating a custom mapper, please refer to [this](#collection-table-mapping-configuration) topic.
-Otherwise, you can refer to the example provided below:
+**31,591** `travel-sample` JSON docs (`1,145 B` avg, `34.5 MiB` total, `_default._default`), Couchbase `8.0.4` → Cassandra `5.0` (`LOCAL_ONE`, static membership, `TRUNCATE` between runs, Ryzen 9 7945HX 8 vCPU, `Go 1.26.11`, non-`-race`). All rows are 5-run medians.
+
+| Configuration (`prio` / `conc` / `inFlight` / `conns` / `cp`) | Time | Throughput | Speedup vs. `v0.2.0` | Peak Heap |
+|:---|:---:|:---:|:---:|:---:|
+| Unmodified `v0.2.0` (`low` / `c1` / `100` / `2`) | 1.517s | 20,829 /s | 1.00× | 143.8 MiB |
+| Sync legacy settings (`low` / `c1` / `100` / `2` / `manual`) | 1.074s | 29,415 /s | 1.41× | 53.5 MiB |
+| Sync high priority (`high` / `c1` / `100` / `2` / `auto`) | 0.934s | 33,826 /s | 1.62× | 82.8 MiB |
+| **Default (`high` / `c4` / `100` / `2` / `auto`)** | **0.836s** | **37,809 /s** | **1.82×** | **192.8 MiB** |
+| Tuned (`high` / `c4` / `200` / `4` / `auto`) | **0.728s** | **43,372 /s** | **2.08×** | **190.6 MiB** |
+
+> Sync mode cuts peak heap by **63%** (`53.5 MiB` vs. `143.8 MiB`) by replacing per-row goroutine spawning with a bounded ordered worker pool; default pipelining (`c4`) is **1.82× faster** (`37,809 /s`) and tuned connection/in-flight settings reach **43,372 /s** (**2.08×**) while preserving per-key ordering and ack-after-write durability.
+
+## Quick Start
 
 ```go
 package main
 
 import (
-  dcpcassandra "github.com/Trendyol/go-dcp-cassandra"
+	dcpcassandra "github.com/Trendyol/go-dcp-cassandra"
+	"github.com/Trendyol/go-dcp-cassandra/cassandra"
+	"github.com/Trendyol/go-dcp-cassandra/couchbase"
 )
 
-
-func CustomMapper(event couchbase.Event) []cassandra.Model {
-  //
+func mapper(ev couchbase.Event) []cassandra.Model {
+	if ev.IsMutated {
+		return []cassandra.Model{&cassandra.Raw{
+			Table:     "documents",
+			Document:  map[string]any{"id": string(ev.Key), "data": string(ev.Value)},
+			Operation: cassandra.Upsert,
+			ID:        string(ev.Key),
+		}}
+	}
+	if ev.IsDeleted || ev.IsExpired {
+		return []cassandra.Model{&cassandra.Raw{
+			Table:     "documents",
+			Filter:    map[string]any{"id": string(ev.Key)},
+			Operation: cassandra.Delete,
+			ID:        string(ev.Key),
+		}}
+	}
+	return nil
 }
 
 func main() {
-  connector, err := dcpcassandra.NewConnectorBuilder("config.yml").
-    SetMapper(CustomMapper). // NOT NEEDED IF YOU'RE USING DEFAULT MAPPER. JUST CALL Build() FUNCTION
-    Build()
-  if err != nil {
-    panic(err)
-  }
-
-  defer connector.Close()
-  connector.Start()
+	c, err := dcpcassandra.NewConnectorBuilder("config.yml").
+		SetMapper(mapper). // omit to use collectionTableMapping
+		Build()
+	if err != nil {
+		panic(err)
+	}
+	defer c.Close()
+	c.Start()
 }
 ```
 
-## How It Works
+Example: [Simple](example/simple/main.go) ([config.yml](example/simple/config.yml))
 
-### Write Pipeline
+**Builder options:** `SetMapper` · `SetBatchMapper` · `SetSinkResponseHandler` · `SetSession` · `SetMetadata` / `SetMetadataFunc` · `SetLogger` · `SetMetricCollectors` (plus `connector.GetBulk()`, `connector.GetSession()`, and `connector.GetDcpClient()`).
 
-```
-Couchbase DCP
-     │
-     ▼
-  mapper()          ← your code transforms a DCP event into []cassandra.Model
-     │
-     ▼
-  active buffer     ← shared in-memory buffer, mutex protected
-     │
-     ├── flush trigger: batchSizeLimit, batchByteSizeLimit, or batchTickerDuration
-     │
-     ▼
-   swap buffer       ← active buffer swapped out; DCP immediately resumes writing to fresh buffer
-     │
-     ├── wait for previous flush to complete (max 2 buffers: one active, one in-flight)
-     │   if Cassandra is slow, AddActions blocks here providing backpressure
-     │
-     ▼
-  concurrent writes ← up to maxInFlightRequests goroutines write to Cassandra simultaneously
-     │               if batchPerEvent: multi-row events grouped into a single UNLOGGED BATCH
-     │
-     ▼
-  all writes done → ack all items in order → dcpClient.Commit()
-     │
-     ▼
-  Cassandra
-```
-
-### Buffering and Flushing
-
-DCP events are accumulated in a shared in-memory buffer. A flush is triggered when any of the following conditions are met:
-
-- The number of items reaches `batchSizeLimit`
-- The estimated byte size of the buffer reaches `batchByteSizeLimit`
-- The `batchTickerDuration` interval elapses
-
-On flush, the buffer is **swapped atomically** — the active buffer is replaced with a fresh empty one and returned immediately, so `AddActions` is never blocked waiting for Cassandra writes.
-
-Only one flush is in flight at a time. If a new flush is triggered while the previous one is still writing, it waits until the previous flush's workers finish before starting its own. This preserves correct checkpoint ordering.
-
-### Concurrent Writes
-
-During a flush, up to `maxInFlightRequests` goroutines write to Cassandra concurrently. This is the primary throughput knob — set it to match the number of Cassandra nodes × connections per node.
-
-With `writeTimestamp: event_time` or `writeTimestamp: now`, concurrent writes for the same key are safe — the `USING TIMESTAMP` clause ensures the most recent event always wins in Cassandra regardless of write completion order.
-
-### Per-Event Batching
-
-When `batchPerEvent: true`, actions returned by the mapper for a **single DCP event** are grouped into one CQL `UNLOGGED BATCH` statement. This reduces round trips for mappers that emit multiple rows per event (e.g. fan-out to multiple tables).
-
-When `batchPerEvent: false` (default), every action is an individual prepared statement routed directly to the owning Cassandra replica via token-aware routing.
-
-### Checkpointing
-
-`dcpClient.Commit()` is called once per flush, after all writes in the flush complete. This is much cheaper than committing per-event — at high throughput, commits happen at the flush boundary (controlled by `batchSizeLimit` and `batchTickerDuration`) rather than on every DCP event.
-
-All items in a flush are acked after writes complete, so the checkpoint always reflects a consistent written state. On a crash, the entire last flush window is replayed.
-
-### Write Timestamp
-
-Set `writeTimestamp` to attach a `USING TIMESTAMP` clause to every write:
-
-- `none` (default): no timestamp clause; Cassandra uses the server-side write time
-- `event_time`: uses the DCP event time in microseconds; correct ordering even with concurrent writes
-- `now`: uses the wall clock at ingestion time in microseconds; same correctness guarantee as `event_time`
-
-Recommended when using concurrent writes (`maxInFlightRequests > 1`) to ensure last-write-wins correctness.
+> Use `cassandra.Raw{Operation: cassandra.RawQuery, Query: "UPDATE ks.counters SET n = n + 1 WHERE id = ?", Values: []any{"k"}}` for arbitrary CQL statements (raw queries are not retried on ambiguous transport/timeout errors unless `Idempotent: true` is set). Implement `cassandra.SinkResponseHandler` (`OnSuccess`, `OnError`, optional `OnInit`/`Close`) to isolate per-write failures without stalling valid writes in the same batch (panic inside `OnError` to abort without acking).
 
 ## Configuration
 
-### Example Configuration
+See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` scalar expansion. Checkpointing uses `go-dcp`'s default `checkpoint.type: "auto"` (`checkpoint.interval: 60s`) gated on `batch.Ack()`; set `checkpoint.type: "manual"` to commit synchronously after every flushed batch. Unset `dcp.config.priority` defaults to `"high"`.
 
-```yaml
-hosts:
-  - http://localhost:8091
-bucketName: example_bucket
-logging:
-  level: info
-dcp:
-  group:
-    name: example_group
-  checkpoint:
-    type: auto       # go-dcp persists checkpoints automatically on an interval
-    interval: 10s    # tune based on acceptable replay window on crash
-metadata:
-  config:
-    bucket: metadata
-cassandra:
-  hosts:
-    - localhost:9042
-  keyspace: example_keyspace
-  timeout: 10s
-  batchSizeLimit: 2000
-  batchByteSizeLimit: 10485760
-  batchTickerDuration: 10s
-  maxInFlightRequests: 100
-  batchPerEvent: false
-  writeTimestamp: event_time
-  hostSelectionPolicy: token_aware
-  collectionTableMapping:
-    - collection: example_collection
-      tableName: example_table
-      fieldMappings:
-        id: "id"                    # Document key → id column
-        partition_key: "partitionId" # JSON field partitionId → partition_key column
-        data: "documentData"         # Full JSON document → data column
-        metadata: "meta"            # JSON field meta → metadata column
-        status: "status"            # JSON field status → status column
+### Cassandra (`cassandra.*`)
+
+| Key | Type | Default | Description |
+|:---|:---|:---|:---|
+| `hosts` / `port` | []string / int | required / `9042` | Cassandra contact points and optional default port. |
+| `keyspace` / `tableName` | string | required / `""` | Target keyspace and optional default table name (validated CQL identifiers). |
+| `username` / `password` | string | | Cassandra credentials (`password` redacted in logs; omitted if empty). |
+| `consistency` / `serialConsistency` | string | `QUORUM` / `""` | Write consistency (`ANY`, `ONE`, `TWO`, `THREE`, `QUORUM`, `ALL`, `LOCAL_QUORUM`, `EACH_QUORUM`, `LOCAL_ONE`) and optional LWT consistency (`SERIAL`, `LOCAL_SERIAL`). |
+| `hostSelectionPolicy` / `localDC` | string | `token_aware` / `""` | `token_aware` or `round_robin`; setting `localDC` enables DC-aware routing. |
+| `compressor` | string | `""` | Optional protocol compression (`snappy` or `lz4`). |
+| `ssl` | object | | `enable`, `caPath`, `certPath`, `keyPath`, `serverName`, `insecureSkipVerify` (TLS 1.2+ minimum). |
+| `timeout` / `connectTimeout` / `keepAlive` | duration | `10s` / `5s` / `30s` | Per-attempt query timeout, initial dial timeout, and TCP keepalive. |
+| `numConns` / `maxPreparedStmts` / `pageSize` | int | `2` / `1000` / `5000` | Connections per host (`1..128`), prepared statement cache size, and default page size. |
+| `protoVersion` / `disableInitialHostLookup` | int / bool | `0` / `false` | Optional CQL protocol version (`1..5`) and peer discovery toggle for NATed/Docker clusters. |
+| `batchSizeLimit` / `batchByteSizeLimit` | int | `2000` / `10485760` | Max items (`1..1,000,000`) and estimated bytes (up to `1 GiB`) per DCP micro-batch. |
+| `batchTickerDuration` | duration | `1s` | Max wait before flushing a partial micro-batch. |
+| `concurrentRequest` | int | `4` | Max pipelined batch flushes in flight (`1..256`; `1` = synchronous). |
+| `maxInFlightRequests` | int | `100` | Max concurrent Cassandra write RPCs across all in-flight batches (`1..10,000`). |
+| `batchPerEvent` / `batchType` | bool / string | `false` / `unlogged` | Group multi-row actions from one DCP event into a single CQL `unlogged` or `logged` batch. |
+| `writeTimestamp` | string | `none` | `none`, `event_time` (DCP event µs), or `now` (wall-clock µs). |
+| `defaultTTL` | duration | `0` | Default row TTL (`USING TTL ?`) applied when a mapping/model omits `ttl`. |
+| `retryPolicy` | object | `3` / `100ms` / `1s` | `numRetries` (`-1` disables; max `100`), `minRetryDelay`, and `maxRetryDelay` (exponential backoff with `crypto/rand` jitter). |
+| `collectionTableMapping` | []object | | Entries with `collection` (`scope.collection`, `collection`, or `_default`), `tableName`, `fieldMappings` (`_key`, `documentData`, or dot-path JSON fields), optional `primaryKeyFields` (tombstone-safe deletes), and `ttl`. |
+
+## Metrics
+
+All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-metrics)) and `prometheus.DefaultGatherer` are exposed automatically on `/metrics` alongside 22 Cassandra-sink metrics (`cbgo_cassandra_connector_*`):
+
+<details>
+<summary>Show all 22 connector metrics</summary>
+
+| Metric | Type | Labels | Description |
+|:---|:---|:---|:---|
+| `cbgo_cassandra_connector_latency_ms_current` | Gauge | — | Latest event-to-completion latency (ms). |
+| `cbgo_cassandra_connector_bulk_request_process_latency_ms_current` | Gauge | — | Latest batch flush duration (ms). |
+| `cbgo_cassandra_connector_bulk_request_size_current` | Gauge | — | Items in the latest batch flushed to Cassandra. |
+| `cbgo_cassandra_connector_bulk_request_byte_size_current` | Gauge | — | Estimated payload bytes in the latest batch. |
+| `cbgo_cassandra_connector_batch_flushes_total` | Counter | `status` | Completed batch flushes (`success`, `error`). |
+| `cbgo_cassandra_connector_batch_duration_seconds` | Histogram | — | Batch flush duration (s). |
+| `cbgo_cassandra_connector_batch_size` | Histogram | — | Batch item count distribution. |
+| `cbgo_cassandra_connector_batch_bytes` | Histogram | — | Estimated batch payload size distribution (bytes). |
+| `cbgo_cassandra_connector_write_total` | Counter | `table`, `operation`, `status` | Executed writes (max 1000 `(table, operation)` pairs, `__other__` overflow). |
+| `cbgo_cassandra_connector_write_duration_seconds` | Histogram | — | Individual Cassandra write or CQL batch duration (s). |
+| `cbgo_cassandra_connector_cql_batches_total` | Counter | `type`, `status` | Executed CQL batches (`unlogged`/`logged`, `success`/`error`). |
+| `cbgo_cassandra_connector_retried_writes_total` | Counter | — | Transient Cassandra write retries. |
+| `cbgo_cassandra_connector_write_errors_total` | Counter | `class` | Write errors by class (`timeout`, `unavailable`, `overloaded`, `connection`, `invalid`, `other`). |
+| `cbgo_cassandra_connector_mapper_duration_seconds` | Histogram | — | Micro-batch mapper execution duration (s). |
+| `cbgo_cassandra_connector_skipped_events_total` | Counter | — | DCP events mapped to zero Cassandra operations. |
+| `cbgo_cassandra_connector_in_flight_batches` | Gauge | — | Current pipelined batches in flight. |
+| `cbgo_cassandra_connector_in_flight_requests` | Gauge | — | Current concurrent Cassandra RPCs in flight. |
+| `cbgo_cassandra_connector_pending_acks` | Gauge | — | Current FIFO DCP ack queue depth. |
+| `cbgo_cassandra_connector_slot_waits_total` | Counter | — | Pipeline waits for a free batch slot. |
+| `cbgo_cassandra_connector_key_conflict_waits_total` | Counter | — | Pipeline waits on an in-flight key conflict. |
+| `cbgo_cassandra_connector_prepared_stmt_cache_size` | Gauge | — | Cached CQL statement template count. |
+| `cbgo_cassandra_connector_sink_handler_errors_total` | Counter | — | Write errors routed to `SinkResponseHandler.OnError`. |
+
+</details>
+
+## Development
+
+```bash
+make test              # Unit tests with -race
+make lint              # golangci-lint v2.15.0 (root + test/integration)
+make build-examples    # Build example modules
+make compose           # Start Couchbase 8.0.4 + Cassandra 5.0
+make test-integration  # Live E2E tests with -race
+make compose-down      # Stop and remove containers/volumes
 ```
 
-### Dcp Configuration
+## Security · License
 
-Check out on [go-dcp](https://github.com/Trendyol/go-dcp#configuration)
-
-### Cassandra Specific Configuration
-
-| Variable                            | Type                     | Required | Default      | Description                                                                                                                                          |
-|-------------------------------------|--------------------------|----------|--------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `cassandra.hosts`                   | []string                 | yes      |              | Cassandra connection hosts                                                                                                                           |
-| `cassandra.username`                | string                   | yes      |              | Cassandra username                                                                                                                                   |
-| `cassandra.password`                | string                   | yes      |              | Cassandra password                                                                                                                                   |
-| `cassandra.keyspace`                | string                   | yes      |              | Cassandra keyspace name                                                                                                                              |
-| `cassandra.timeout`                 | time.Duration            | no       | 10s          | Cassandra query timeout                                                                                                                              |
-| `cassandra.batchSizeLimit`          | int                      | no       | 2000         | Flush the buffer when this many items have accumulated                                                                                               |
-| `cassandra.batchByteSizeLimit`      | int                      | no       | 10485760     | Flush the buffer when its estimated byte size exceeds this limit                                                                                     |
-| `cassandra.batchTickerDuration`     | time.Duration            | no       | 10s          | Flush the buffer at this interval even if size/byte limits are not reached                                                                           |
-| `cassandra.maxInFlightRequests`     | int                      | no       | 100          | Maximum concurrent Cassandra writes during a flush. Set to Cassandra node count × connections per node                                               |
-| `cassandra.batchPerEvent`           | bool                     | no       | false        | Group multiple rows from the same DCP event into a single CQL UNLOGGED BATCH. Useful when the mapper emits multiple rows per event                   |
-| `cassandra.writeTimestamp`          | string                   | no       | none         | `none`, `event_time` (DCP event time in µs), or `now` (ingestion wall clock in µs). Recommended when maxInFlightRequests > 1                        |
-| `cassandra.hostSelectionPolicy`     | string                   | no       | token_aware  | `token_aware` (default) or `round_robin`                                                                                                             |
-| `cassandra.consistency`             | string                   | no       | QUORUM       | Cassandra consistency level                                                                                                                          |
-| `cassandra.tableName`               | string                   | no       |              | Target table name (used when no collection mapping is configured)                                                                                    |
-| `cassandra.collectionTableMapping`  | []CollectionTableMapping | no       |              | Used by the default mapper. See next section                                                                                                         |
-
-### DCP Event Contract
-
-When implementing a custom mapper, the `couchbase.Event` you receive has different payloads depending on the event type:
-
-| Event Type | `event.Key` | `event.Value` | Description |
-|------------|-------------|---------------|-------------|
-| Mutation   | Document key | Full document body (JSON) | Document was created or updated |
-| Deletion   | Document key | Document body (may be present depending on DCP stream config) | Document was deleted |
-| Expiration | Document key | Always nil (Couchbase DCP protocol does not include body for expirations) | Document TTL expired |
-
-When writing a custom mapper, rely on the event type to determine the operation rather than checking whether `event.Value` is nil.
-
-### Collection Table Mapping Configuration
-
-Collection table mapping configuration is optional. This configuration should only be provided if you are using the default mapper. If you are implementing your own custom mapper function, this configuration is not needed.
-
-| Variable                                                 | Type    | Required | Default | Description                                                                  |
-|----------------------------------------------------------|---------|----------|---------|------------------------------------------------------------------------------|
-| `cassandra.collectionTableMapping[].collection`          | string   | yes      |         | Couchbase collection name                                                    |
-| `cassandra.collectionTableMapping[].tableName`           | string   | yes      |         | Target Cassandra table name                                                  |
-| `cassandra.collectionTableMapping[].fieldMappings`       | map      | yes      |         | Mapping between Cassandra columns and JSON document fields. Key is Cassandra column name, value is source field name. Special values: `_key` for document key, `documentData` for full JSON document |
-| `cassandra.collectionTableMapping[].primaryKeyFields`    | []string | no       |         | Cassandra column names that form the primary key. When set, DELETE and expiration operations only include these columns in the WHERE clause, preventing tombstones from null non-PK columns. Each name must exist as a key in `fieldMappings`. |
-
-#### Field Mappings Example
-
-Given a Couchbase document:
-```json
-{
-  "userId": "user123",
-  "name": "John Doe",
-  "email": "john@example.com",
-  "metadata": {
-    "createdAt": "2024-01-01T00:00:00Z",
-    "version": 1
-  }
-}
-```
-
-And field mappings:
-```yaml
-fieldMappings:
-  id: "id"              # Document key → id column
-  user_id: "userId"     # JSON field userId → user_id column
-  full_name: "name"     # JSON field name → full_name column
-  email_address: "email" # JSON field email → email_address column
-  raw_data: "documentData" # Full JSON document → raw_data column
-  meta_info: "metadata"  # JSON field metadata → meta_info column
-```
-
-The resulting Cassandra row will have:
-- `id`: Document key (e.g., "doc123")
-- `user_id`: "user123"
-- `full_name`: "John Doe"
-- `email_address`: "john@example.com"
-- `raw_data`: Full JSON string
-- `meta_info`: {"createdAt": "2024-01-01T00:00:00Z", "version": 1}
-
-#### PrimaryKeyFields Example
-
-When a document is deleted or expires, the default mapper builds a `DELETE FROM table WHERE ...` query using all mapped fields. For tables with non-PK columns, this writes null values and creates Cassandra tombstones over time.
-
-Setting `primaryKeyFields` limits the WHERE clause to only the primary key columns:
-
-```yaml
-collectionTableMapping:
-  - collection: orders
-    tableName: orders_table
-    primaryKeyFields: ["order_id", "partition_id"]
-    fieldMappings:
-      order_id: "_key"
-      partition_id: "partitionId"
-      status: "status"
-      data: "documentData"
-```
-
-With this config, a delete event produces `DELETE FROM orders_table WHERE order_id = ? AND partition_id = ?` instead of including `status` and `data` in the query.
-
-Without `primaryKeyFields`, existing behavior is preserved and all mapped fields are included.
-
-## Exposed metrics
-
-| Metric Name                                   | Description                   | Labels | Value Type |
-|-----------------------------------------------|-------------------------------|--------|------------|
-| go_dcp_cassandra_connector_latency_ms_current | Time to adding to the batch.  | N/A    | Gauge      |
-| go_dcp_cassandra_connector_bulk_request_process_latency_ms_current | Time to process bulk request. | N/A    | Gauge      |
-
-You can also use all DCP-related metrics explained [here](https://github.com/Trendyol/go-dcp#exposed-metrics).
-All DCP-related metrics are automatically injected. It means you don't need to do anything.
-
-## Error Handling
-
-- **Cassandra write errors**: Application panics and does not commit to Couchbase to ensure data consistency
-- Cassandra connection errors
-- Couchbase connection errors
-- Document parsing errors
-- Timeout errors
-- Network connection issues
-
-## Contributing
-
-Go DCP Cassandra is always open for direct contributions. For more information please check
-our [Contribution Guideline document](./CONTRIBUTING.md).
-
-## License
-
-Released under the [MIT License](LICENSE).
+See [SECURITY.md](SECURITY.md). Released under the MIT License.

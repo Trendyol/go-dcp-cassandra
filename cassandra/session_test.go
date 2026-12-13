@@ -79,7 +79,7 @@ func TestConcurrentPreparedQuery(t *testing.T) {
 	session := &threadSafeMockSession{callCount: &callCount}
 	var wg sync.WaitGroup
 
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		stmt := "SELECT * FROM test WHERE id = ?"
 		if i%2 == 0 {
 			stmt = "INSERT INTO test (id, name) VALUES (?, ?)"

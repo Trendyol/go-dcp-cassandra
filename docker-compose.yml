@@ -1,33 +1,42 @@
-version: '3.8'
-
 services:
   couchbase:
-    image: couchbase:7.2.0
+    build:
+      context: ./test/couchbase
+      dockerfile: Dockerfile
     ports:
       - "8091:8091"
-      - "8092:8092"
-      - "8093:8093"
-      - "8094:8094"
       - "11210:11210"
     environment:
-      - COUCHBASE_ADMINISTRATOR_USERNAME=Administrator
-      - COUCHBASE_ADMINISTRATOR_PASSWORD=password
-    volumes:
-      - couchbase_data:/opt/couchbase/var
+      CB_USERNAME: ${CB_USERNAME:-user}
+      CB_PASSWORD: ${CB_PASSWORD:-password}
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/cb-ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 15s
 
   cassandra:
-    image: cassandra:4.1
+    image: cassandra:5.0@sha256:2f273c245a9252da83fae68a926036c4ed7988c69a847c7b6e73e8f802eada31
     ports:
       - "9042:9042"
     environment:
-      - CASSANDRA_CLUSTER_NAME=test-cluster
-      - CASSANDRA_DC=datacenter1
-      - CASSANDRA_RACK=rack1
-      - CASSANDRA_ENDPOINT_SNITCH=GossipingPropertyFileSnitch
-      - CASSANDRA_NUM_TOKENS=128
+      CASSANDRA_CLUSTER_NAME: test-cluster
+      CASSANDRA_DC: datacenter1
+      CASSANDRA_RACK: rack1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      CASSANDRA_NUM_TOKENS: "16"
+      HEAP_NEWSIZE: 256M
+      MAX_HEAP_SIZE: 1G
+      JVM_OPTS: "-Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.initial_token=0"
     volumes:
       - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
 
 volumes:
-  couchbase_data:
   cassandra_data:

@@ -1,7 +1,7 @@
 hosts:
-  - http://localhost:8091
-bucketName: example_bucket
-username: username
+  - localhost:8091
+bucketName: dcp-test
+username: user
 password: password
 logging:
   level: info
@@ -12,30 +12,29 @@ dcp:
       rebalanceDelay: 3s
 metadata:
   config:
-    bucket: metadata
-    scope: example_scope
-    collection: example_collection
+    bucket: checkpoint-bucket-name
+    scope: _default
+    collection: _default
   type: couchbase
-
 cassandra:
   hosts:
     - localhost:9042
   keyspace: example_keyspace
   tableName: example_table
-  username: username
-  password: password
   timeout: 10s
   batchSizeLimit: 1000
   batchByteSizeLimit: 10485760
-  workerCount: 4
-  batchTickerDuration: 5s
-  consistency: QUORUM
+  batchTickerDuration: 1s
+  concurrentRequest: 4
+  maxInFlightRequests: 100
+  consistency: LOCAL_ONE
   collectionTableMapping:
     - collection: _default
       tableName: example_table
+      primaryKeyFields:
+        - id
       fieldMappings:
-        id: "id"
+        id: "_key"
         name: "name"
         email: "email"
-        created_at: "createdAt"
-        updated_at: "updatedAt"
+        data: "documentData"
