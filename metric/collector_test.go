@@ -2,94 +2,115 @@ package metric
 
 import (
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Trendyol/go-dcp-cassandra/cassandra"
+	"github.com/Trendyol/go-dcp-cassandra/config"
 )
 
-func TestNewMetricCollector(t *testing.T) {
-	bulk := &cassandra.Bulk{}
-	collector := NewMetricCollector(bulk)
+type noopSession struct{}
 
-	assert.NotNil(t, collector)
-	assert.Equal(t, bulk, collector.bulk)
-	assert.NotNil(t, collector.processLatency)
-	assert.NotNil(t, collector.bulkRequestProcessLatency)
-}
+func (noopSession) Query(string, ...any) cassandra.Query         { return noopQuery{} }
+func (noopSession) PreparedQuery(string, ...any) cassandra.Query { return noopQuery{} }
+func (noopSession) NewBatch(cassandra.BatchType) cassandra.Batch { return noopBatch{} }
+func (noopSession) Close()                                       {}
 
-func TestCollector_Describe(t *testing.T) {
-	bulk := &cassandra.Bulk{}
-	collector := NewMetricCollector(bulk)
+type noopQuery struct{}
 
-	ch := make(chan *prometheus.Desc, 10)
-	collector.Describe(ch)
-	close(ch)
+func (noopQuery) Exec() error { return nil }
 
-	descriptions := make([]*prometheus.Desc, 0)
-	for desc := range ch {
-		descriptions = append(descriptions, desc)
+type noopBatch struct{}
+
+func (noopBatch) Query(string, ...any) {}
+func (noopBatch) WithTimestamp(int64)  {}
+func (noopBatch) Size() int            { return 0 }
+func (noopBatch) ExecuteBatch() error  { return nil }
+
+func TestNewMetricCollector_DescribeAndLint(t *testing.T) {
+	cfg := &config.Connector{
+		Cassandra: config.Cassandra{
+			Hosts:             []string{"127.0.0.1:9042"},
+			Keyspace:          "ks",
+			ConcurrentRequest: 2,
+		},
 	}
+	cfg.ApplyDefaults()
+	bulk, err := cassandra.NewBulkWithOptions(cfg, func() {}, cassandra.Options{Session: noopSession{}})
+	require.NoError(t, err)
+	defer bulk.Close()
 
-	assert.Len(t, descriptions, 4)
-}
+	bulk.ProcessBatch(
+		2,
+		func(i int) (time.Time, string, []cassandra.Model) {
+			if i == 0 {
+				return time.Now().Add(-5 * time.Millisecond), "k1", []cassandra.Model{
+					&cassandra.Raw{
+						Table:     "orders",
+						Document:  map[string]any{"id": "k1", "val": "hello"},
+						Operation: cassandra.Upsert,
+					},
+				}
+			}
+			return time.Now(), "k2", nil
+		},
+		func() {},
+		func() {},
+	)
+	bulk.Drain()
+	bulk.RecordMapperDuration(2 * time.Millisecond)
+	bulk.RecordSkippedEvents(1)
 
-func TestCollector_Collect(t *testing.T) {
-	bulk := &cassandra.Bulk{}
 	collector := NewMetricCollector(bulk)
+	require.NotNil(t, collector)
 
-	ch := make(chan prometheus.Metric, 10)
-	collector.Collect(ch)
-	close(ch)
-
-	metrics := make([]prometheus.Metric, 0)
-	for metric := range ch {
-		metrics = append(metrics, metric)
-	}
-
-	assert.Len(t, metrics, 4)
-}
-
-func TestCollector_Unregister(t *testing.T) {
-	bulk := &cassandra.Bulk{}
-	collector := NewMetricCollector(bulk)
-
-	collector.Unregister()
-}
-
-func TestCollector_Integration(t *testing.T) {
-	bulk := &cassandra.Bulk{}
-	collector := NewMetricCollector(bulk)
-
-	descCh := make(chan *prometheus.Desc, 10)
+	descCh := make(chan *prometheus.Desc, 64)
 	collector.Describe(descCh)
 	close(descCh)
-
-	descriptions := make([]*prometheus.Desc, 0)
-	for desc := range descCh {
-		descriptions = append(descriptions, desc)
+	var descs []*prometheus.Desc
+	for d := range descCh {
+		descs = append(descs, d)
 	}
+	assert.Len(t, descs, 22)
 
-	assert.Len(t, descriptions, 4, "Should have 2 metric descriptions")
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(collector))
 
-	metricCh := make(chan prometheus.Metric, 10)
-	collector.Collect(metricCh)
-	close(metricCh)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	assert.Len(t, families, 22)
 
-	metrics := make([]prometheus.Metric, 0)
-	for metric := range metricCh {
-		metrics = append(metrics, metric)
+	names := make(map[string]bool, len(families))
+	for _, f := range families {
+		names[f.GetName()] = true
 	}
+	assert.True(t, names["cbgo_cassandra_connector_latency_ms_current"])
+	assert.True(t, names["cbgo_cassandra_connector_bulk_request_process_latency_ms_current"])
+	assert.True(t, names["cbgo_cassandra_connector_bulk_request_size_current"])
+	assert.True(t, names["cbgo_cassandra_connector_bulk_request_byte_size_current"])
+	assert.True(t, names["cbgo_cassandra_connector_write_total"])
+	assert.True(t, names["cbgo_cassandra_connector_batch_flushes_total"])
 
-	assert.Len(t, metrics, 4, "Should have 4 metric")
+	problems, err := testutil.CollectAndLint(collector)
+	require.NoError(t, err)
+	for _, p := range problems {
+		// Only the 2 preserved legacy *_ms_current metrics use abbreviated units.
+		assert.Contains(t, p.Metric, "_ms_current", "unexpected Prometheus lint issue: %+v", p)
+	}
 }
 
-func TestNewMetricCollector_WithNilBulk(t *testing.T) {
-	collector := NewMetricCollector(nil)
-
-	assert.NotNil(t, collector)
-	assert.Nil(t, collector.bulk)
-	assert.NotNil(t, collector.processLatency)
-	assert.NotNil(t, collector.bulkRequestProcessLatency)
+func TestNewMetricCollector_ZeroAndNilBulk(t *testing.T) {
+	for _, b := range []*cassandra.Bulk{nil, {}} {
+		collector := NewMetricCollector(b)
+		reg := prometheus.NewRegistry()
+		require.NoError(t, reg.Register(collector))
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, len(families), 21)
+		collector.Unregister()
+	}
 }

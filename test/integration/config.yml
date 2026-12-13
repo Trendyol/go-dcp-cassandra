@@ -1,0 +1,37 @@
+hosts:
+  - localhost:8091
+username: user
+password: password
+bucketName: dcp-test
+rollbackMitigation:
+  disabled: true
+dcp:
+  group:
+    name: integrationGroup
+metadata:
+  type: couchbase
+  readOnly: true
+  config:
+    bucket: checkpoint-bucket-name
+    scope: _default
+    collection: _default
+cassandra:
+  hosts:
+    - localhost:9042
+  keyspace: dcp_integration
+  consistency: LOCAL_ONE
+  timeout: 15s
+  connectTimeout: 10s
+  batchSizeLimit: 1000
+  batchByteSizeLimit: 10485760
+  batchTickerDuration: 500ms
+  concurrentRequest: 4
+  maxInFlightRequests: 100
+  collectionTableMapping:
+    - collection: _default
+      tableName: travel_docs
+      primaryKeyFields:
+        - id
+      fieldMappings:
+        id: "_key"
+        data: "documentData"

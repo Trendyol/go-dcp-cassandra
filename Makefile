@@ -1,53 +1,55 @@
-GO_TOOLCHAIN ?= go1.26.11
-BIN_DIR ?= ./bin
+.PHONY: default init clean linter lint lint-changed fmt test test-integration coverage build-examples compose compose-down tidy
 
-.PHONY: build
-build:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go build -v ./...
+default: test
 
-.PHONY: tools
-tools:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.53.0
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go install golang.org/x/tools/cmd/goimports@v0.53.0
+init:
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
-.PHONY: clean
 clean:
-	rm -rf $(BIN_DIR)
+	rm -rf ./bin ./build coverage.out coverage.txt coverage.html
 
-.PHONY: linter
-linter: tools
-	fieldalignment -fix ./...
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) golangci-lint run -c .golangci.yml --timeout=5m -v --fix
+linter:
+	golangci-lint run -c .golangci.yml --timeout=5m -v --fix
+	(cd test/integration && golangci-lint run --config=../../.golangci.yml --timeout=5m -v --fix .)
 
-.PHONY: lint
-lint: tools
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) golangci-lint run -c .golangci.yml --timeout=5m -v
+lint:
+	golangci-lint run -c .golangci.yml --timeout=5m -v
+	(cd test/integration && golangci-lint run --config=../../.golangci.yml --timeout=5m -v .)
 
-.PHONY: test
+lint-changed:
+	golangci-lint run -c .golangci.yml --new-from-rev=HEAD --timeout=5m
+	(cd test/integration && golangci-lint run --config=../../.golangci.yml --new-from-rev=HEAD --timeout=5m .)
+
+fmt:
+	golangci-lint fmt -c .golangci.yml
+	(cd test/integration && golangci-lint fmt --config=../../.golangci.yml .)
+
 test:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -v ./...
+	go test -race -count=1 ./...
 
-.PHONY: bench
-bench:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go test ./... -bench . -benchmem
+test-integration:
+	(cd test/integration && go test -v -race -count=1 -timeout=10m .)
 
-.PHONY: build-example
-build-example:
-	mkdir -p $(BIN_DIR)
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go build -o $(BIN_DIR)/example-simple ./example/simple/main.go
+coverage:
+	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
 
-.PHONY: compose
+build-examples:
+	@for dir in example/*; do \
+		[ -f "$$dir/go.mod" ] || continue; \
+		echo "Building $$dir"; \
+		(cd "$$dir" && go build -o /dev/null ./...) || exit 1; \
+	done
+
 compose:
 	docker compose up --wait --build --force-recreate --remove-orphans
 
-.PHONY: tidy
+compose-down:
+	docker compose down -v --remove-orphans
+
 tidy:
-	GOTOOLCHAIN=$(GO_TOOLCHAIN) go mod tidy
-	cd example/simple && GOTOOLCHAIN=$(GO_TOOLCHAIN) go mod tidy && cd ../..
-
-.PHONY: fmt
-fmt: tools
-	@echo "Formatting Go files..."
-	find . -type f -name '*.go' ! -name '*.gomock.go' -print0 | xargs -0 goimports -w -l -local github.com/Trendyol/go-dcp-cassandra
-
+	go mod tidy
+	@for dir in example/* test/integration; do \
+		[ -f "$$dir/go.mod" ] || continue; \
+		(cd "$$dir" && go mod tidy) || exit 1; \
+	done

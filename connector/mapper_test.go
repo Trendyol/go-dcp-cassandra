@@ -135,7 +135,7 @@ func TestConcurrentMapperAccess(t *testing.T) {
 	SetCollectionTableMappings(&mappings)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		col := "col_a"
 		if i%2 == 0 {
 			col = "col_b"
@@ -215,7 +215,7 @@ func TestConcurrentMapperAccess_WithMappingUpdate(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		wg.Go(func() {
 			event := couchbase.NewMutateEvent(
 				[]byte("key"), []byte(`{}`), "col",
@@ -226,7 +226,7 @@ func TestConcurrentMapperAccess_WithMappingUpdate(t *testing.T) {
 		})
 	}
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		wg.Go(func() {
 			m := []config.CollectionTableMapping{
 				{Collection: "col", TableName: "table", FieldMappings: map[string]string{"id": "_key"}},
@@ -400,4 +400,78 @@ func TestDefaultMapper_PrimaryKeyFields_SinglePK(t *testing.T) {
 	raw := result[0].(*cassandra.Raw)
 	assert.Len(t, raw.Filter, 1, "only PK field should remain")
 	assert.Equal(t, "doc_1", raw.Filter["id"])
+}
+
+func TestCollectionTableMapper_ScopePrecedenceTTLAndNonJSONDelete(t *testing.T) {
+	mapper := NewCollectionTableMapper([]config.CollectionTableMapping{
+		{
+			Collection:    "_default",
+			TableName:     "default_tbl",
+			FieldMappings: map[string]string{"id": "_key", "body": "documentData"},
+		},
+		{
+			Collection:    "orders",
+			TableName:     "generic_orders",
+			FieldMappings: map[string]string{"id": "_key", "nested": "meta.id", "dt": "date"},
+		},
+		{
+			Collection:       "shop.orders",
+			TableName:        "shop_orders",
+			PrimaryKeyFields: []string{"id"},
+			FieldMappings:    map[string]string{"id": "_key", "nested": "meta.id", "dt": "date"},
+			TTL:              2 * time.Hour,
+		},
+	}, 30*time.Minute)
+
+	evScoped := couchbase.NewMutateEventWithParams(couchbase.EventParams{
+		ScopeName:      "shop",
+		CollectionName: "orders",
+		Key:            []byte("o1"),
+		Value:          []byte(`{"meta":{"id":"m1"},"date":"42.5"}`),
+		EventTime:      time.Now(),
+	})
+	res := mapper.MapEvent(evScoped)
+	require.Len(t, res, 1)
+	raw := res[0].(*cassandra.Raw)
+	assert.Equal(t, "shop_orders", raw.Table)
+	assert.Equal(t, 2*time.Hour, raw.TTL)
+	assert.Equal(t, "m1", raw.Document["nested"])
+	assert.Equal(t, 42.5, raw.Document["dt"])
+	assert.Equal(t, "o1", raw.ID)
+
+	evUnscoped := couchbase.NewMutateEventWithParams(couchbase.EventParams{
+		ScopeName:      "other",
+		CollectionName: "orders",
+		Key:            []byte("o2"),
+		Value:          []byte(`{"date":"not-a-number"}`),
+		EventTime:      time.Now(),
+	})
+	res2 := mapper.MapEvent(evUnscoped)
+	require.Len(t, res2, 1)
+	raw2 := res2[0].(*cassandra.Raw)
+	assert.Equal(t, "generic_orders", raw2.Table)
+	assert.Equal(t, 30*time.Minute, raw2.TTL)
+	assert.Equal(t, 0.0, raw2.Document["dt"])
+
+	// Non-JSON deletion payload must not panic.
+	evDel := couchbase.NewDeleteEventWithParams(couchbase.EventParams{
+		ScopeName:      "shop",
+		CollectionName: "orders",
+		Key:            []byte("o1"),
+		Value:          []byte(`not-json`),
+		EventTime:      time.Now(),
+	})
+	resDel := mapper.MapEvent(evDel)
+	require.Len(t, resDel, 1)
+	rawDel := resDel[0].(*cassandra.Raw)
+	assert.Equal(t, cassandra.Delete, rawDel.Operation)
+	assert.Equal(t, "o1", rawDel.Filter["id"])
+
+	// Unknown collection without fallback panics cleanly.
+	strict := NewCollectionTableMapper([]config.CollectionTableMapping{
+		{Collection: "only_this", TableName: "t", FieldMappings: map[string]string{"id": "_key"}},
+	}, 0)
+	assert.Panics(t, func() {
+		strict.MapEvent(couchbase.NewMutateEvent([]byte("k"), []byte(`{}`), "other", time.Now(), 1, 0))
+	})
 }
