@@ -1,5 +1,5 @@
-github.com/Trendyol/go-dcp v1.4.3 h1:CFdxUlXEiPEwsJitTBLTi4tkKx5qb0k4mSnk0HOaOSQ=
-github.com/Trendyol/go-dcp v1.4.3/go.mod h1:gr/ItL8sIGhRvkuOcwFkn+MWLcqeZQR9YGwnUobPq3g=
+github.com/Trendyol/go-dcp v1.4.5 h1:QrpwQ5Wig8kMyEC69xJ/FpcInuRk17DyZ1UK7ydi2DA=
+github.com/Trendyol/go-dcp v1.4.5/go.mod h1:gr/ItL8sIGhRvkuOcwFkn+MWLcqeZQR9YGwnUobPq3g=
 github.com/ansrivas/fiberprometheus/v2 v2.18.0 h1:cxjAl2urLYbUu0/2KusrA8Vxkk/8v2WRzmlrhvsR3GE=
 github.com/ansrivas/fiberprometheus/v2 v2.18.0/go.mod h1:3YCvolUcblrr6IPZqPmHvWw5NJHHNrKS58XIrYXMinY=
 github.com/apache/cassandra-gocql-driver/v2 v2.2.0 h1:t/tcCpYdBQuyPy0E52SNsyKRG/61Pv2V8+429gKYKzw=
