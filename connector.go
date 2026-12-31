@@ -251,6 +251,13 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, string, []c
 	return item.EventTime, string(item.Key), c.mapper(ev)
 }
 
+func (c *connector) mapParallel(batch *models.Batch) [][]cassandra.Model {
+	return models.MapBatch(batch, 0, func(_ int, item *models.BatchItem) []cassandra.Model {
+		_, _, actions := c.mapBatchItem(item)
+		return actions
+	})
+}
+
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 || c.bulk.IsClosed() {
 		return nil
@@ -259,10 +266,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 	var skipped uint64
 
 	if c.batchMapper != nil {
-		view := &models.Batch{
-			Items: slices.Clone(origItems),
-			Bytes: batch.Bytes,
-		}
+		view := batch.View()
 		mapStart := time.Now()
 		var mapDur time.Duration
 		mapRecorded := false
@@ -296,6 +300,21 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 			batch.Ack,
 			batch.Commit,
 		)
+		return nil
+	}
+
+	if batch.Workers() > 1 && len(origItems) > 1 {
+		start := time.Now()
+		mapped := c.mapParallel(batch)
+		c.bulk.RecordMapperDuration(time.Since(start))
+		c.bulk.ProcessBatch(len(origItems), func(i int) (time.Time, string, []cassandra.Model) {
+			item := &origItems[i]
+			if len(mapped[i]) == 0 {
+				skipped++
+			}
+			return item.EventTime, string(item.Key), mapped[i]
+		}, batch.Ack, batch.Commit)
+		c.bulk.RecordSkippedEvents(skipped)
 		return nil
 	}
 
